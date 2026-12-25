@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Decimal export from stored values with the logical precision and scale.
+//! Decimal export with the precision and scale of the requested Arrow type.
 //!
-//! Exporting a `Widen` child directly avoids an intermediate widening copy. Narrowing conversions
-//! ignore null payloads because those bytes do not constrain the Arrow value width.
+//! Exporting a `Widen` child directly avoids an intermediate widening copy.
 
 use std::sync::Arc;
 
@@ -15,22 +14,20 @@ use arrow_array::Decimal128Array as ArrowDecimal128Array;
 use arrow_array::Decimal256Array as ArrowDecimal256Array;
 use arrow_buffer::i256;
 use arrow_schema::DataType;
-use itertools::Itertools;
 use num_traits::AsPrimitive;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::Widen;
 use vortex_array::arrays::widen::WidenArraySlotsExt;
-use vortex_array::dtype::BigCast;
+use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::DecimalType;
-use vortex_array::dtype::NativeDecimalType;
 use vortex_buffer::Buffer;
 use vortex_error::VortexResult;
-use vortex_error::vortex_err;
-use vortex_mask::AllOr;
-use vortex_mask::Mask;
+use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
 
 use crate::null_buffer::to_null_buffer;
 
@@ -39,13 +36,21 @@ pub(super) fn to_arrow_decimal(
     data_type: &DataType,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrowArrayRef> {
-    let decimal_dtype = *array.dtype().as_decimal_opt().ok_or_else(|| {
-        vortex_err!(
-            "Cannot convert Vortex array with dtype {} to an Arrow {} array",
-            array.dtype(),
-            data_type
-        )
-    })?;
+    vortex_ensure!(
+        array.dtype().is_decimal(),
+        "Cannot convert Vortex array with dtype {} to an Arrow {} array",
+        array.dtype(),
+        data_type
+    );
+    let (DataType::Decimal32(precision, scale)
+    | DataType::Decimal64(precision, scale)
+    | DataType::Decimal128(precision, scale)
+    | DataType::Decimal256(precision, scale)) = data_type
+    else {
+        unreachable!("to_arrow_decimal called with non-decimal type");
+    };
+    let decimal_dtype = DecimalDType::try_new(*precision, *scale)?;
+    let array = array.cast(DType::Decimal(decimal_dtype, array.dtype().nullability()))?;
 
     // A `Widen` holds the same values in a narrower child. Exporting the child copies each value
     // once, into the Arrow width. Executing the `Widen` first would also copy each value into the
@@ -89,12 +94,9 @@ fn to_arrow_decimal32(
             Buffer::from_trusted_len_iter(values.buffer::<i16>().into_iter().map(|x| x.as_()))
         }
         DecimalType::I32 => values.buffer::<i32>(),
-        DecimalType::I64 => narrow_values::<i64, i32>(values.buffer::<i64>(), &validity)?,
-        DecimalType::I128 => narrow_values::<i128, i32>(values.buffer::<i128>(), &validity)?,
-        DecimalType::I256 => narrow_values::<vortex_array::dtype::i256, i32>(
-            values.buffer::<vortex_array::dtype::i256>(),
-            &validity,
-        )?,
+        values_type @ (DecimalType::I64 | DecimalType::I128 | DecimalType::I256) => {
+            vortex_bail!("Arrow Decimal32 cannot hold {decimal_dtype} values of type {values_type}")
+        }
     };
 
     Ok(Arc::new(
@@ -125,11 +127,9 @@ fn to_arrow_decimal64(
             Buffer::from_trusted_len_iter(values.buffer::<i32>().into_iter().map(|x| x.as_()))
         }
         DecimalType::I64 => values.buffer::<i64>(),
-        DecimalType::I128 => narrow_values::<i128, i64>(values.buffer::<i128>(), &validity)?,
-        DecimalType::I256 => narrow_values::<vortex_array::dtype::i256, i64>(
-            values.buffer::<vortex_array::dtype::i256>(),
-            &validity,
-        )?,
+        values_type @ (DecimalType::I128 | DecimalType::I256) => {
+            vortex_bail!("Arrow Decimal64 cannot hold {decimal_dtype} values of type {values_type}")
+        }
     };
 
     Ok(Arc::new(
@@ -163,10 +163,11 @@ fn to_arrow_decimal128(
             Buffer::from_trusted_len_iter(values.buffer::<i64>().into_iter().map(|x| x.as_()))
         }
         DecimalType::I128 => values.buffer::<i128>(),
-        DecimalType::I256 => narrow_values::<vortex_array::dtype::i256, i128>(
-            values.buffer::<vortex_array::dtype::i256>(),
-            &validity,
-        )?,
+        values_type @ DecimalType::I256 => {
+            vortex_bail!(
+                "Arrow Decimal128 cannot hold {decimal_dtype} values of type {values_type}"
+            )
+        }
     };
 
     Ok(Arc::new(
@@ -216,48 +217,6 @@ fn to_arrow_decimal256(
     ))
 }
 
-/// Narrows the decimal `values` to `T`, and writes zero into every null row.
-///
-/// Every valid value **must** fit in `T`, or this returns an error. A null row can hold any value,
-/// including one that does not fit in `T`, so this never converts it. The zeroed null rows match
-/// [`copy_to_canonical_width`], but unlike it, this checks only that each valid value fits in `T`,
-/// not that it fits the precision.
-///
-/// [`copy_to_canonical_width`]: vortex_array::arrays::decimal::copy_to_canonical_width
-fn narrow_values<S: NativeDecimalType, T: NativeDecimalType>(
-    values: Buffer<S>,
-    validity: &Mask,
-) -> VortexResult<Buffer<T>> {
-    let narrow = |value: S| {
-        <T as BigCast>::from(value).ok_or_else(|| {
-            vortex_err!(
-                "every valid {} value must fit in {} to narrow, got {value}",
-                S::DECIMAL_TYPE,
-                T::DECIMAL_TYPE,
-            )
-        })
-    };
-
-    match validity.bit_buffer() {
-        AllOr::All => values
-            .into_iter()
-            .map(narrow)
-            .process_results(|iter| Buffer::from_trusted_len_iter(iter)),
-        AllOr::None => Ok(Buffer::zeroed(values.len())),
-        AllOr::Some(is_valid) => values
-            .into_iter()
-            .zip(is_valid.iter())
-            .map(|(value, is_valid)| {
-                if is_valid {
-                    narrow(value)
-                } else {
-                    Ok(T::default())
-                }
-            })
-            .process_results(|iter| Buffer::from_trusted_len_iter(iter)),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     //! Decimal export equivalence and width checks for canonical arrays and `Widen` children.
@@ -288,10 +247,8 @@ mod tests {
     use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
-    use vortex_mask::Mask;
     use vortex_session::VortexSession;
 
-    use super::narrow_values;
     use crate::ExecuteArrowExt;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -357,6 +314,30 @@ mod tests {
             &arrow,
             Decimal128Array::from(vec![1, 2, 3, 4, 5]).with_precision_and_scale(19, 2)?,
         );
+
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::precision(DataType::Decimal128(21, 2))]
+    #[case::larger_scale(DataType::Decimal128(21, 3))]
+    #[case::smaller_scale(DataType::Decimal128(19, 1))]
+    #[case::narrower_width(DataType::Decimal64(18, 2))]
+    fn test_to_arrow_casts_to_requested_decimal(#[case] data_type: DataType) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let decimal = DecimalArray::new(
+            buffer![120i128, -450, i128::MAX],
+            DecimalDType::new(19, 2),
+            Validity::from_iter([true, true, false]),
+            &mut ctx,
+        );
+        let reference = Decimal128Array::from(vec![Some(120), Some(-450), None])
+            .with_precision_and_scale(19, 2)?;
+
+        let field = Field::new("", data_type, true);
+        let actual = decimal.into_array().execute_arrow(Some(&field), &mut ctx)?;
+        let expected = arrow_cast::cast(&reference, field.data_type())?;
+        assert_eq!(&actual, &expected);
 
         Ok(())
     }
@@ -498,41 +479,26 @@ mod tests {
     }
 
     #[rstest]
-    #[case::partially_null(Mask::from_iter([true, false]), [1, 0])]
-    #[case::all_null(Mask::new_false(2), [0, 0])]
-    fn test_narrow_values_skips_null_rows(
-        #[case] validity: Mask,
-        #[case] expected: [i64; 2],
-    ) -> VortexResult<()> {
-        let values = narrow_values::<i128, i64>(buffer![1i128, i128::MAX], &validity)?;
-        assert_eq!(values.as_slice(), &expected);
-
-        Ok(())
-    }
-
-    #[rstest]
-    #[case::all_valid(Validity::NonNullable)]
-    #[case::partially_valid(Validity::from_iter([true, false]))]
-    fn test_to_arrow_rejects_valid_value_that_does_not_fit(
-        #[case] validity: Validity,
+    #[case::precision(10i128.pow(18), DataType::Decimal64(18, 2), "does not fit in precision")]
+    #[case::scale(121, DataType::Decimal128(19, 1), "would lose precision")]
+    fn test_to_arrow_rejects_value_that_does_not_fit(
+        #[case] value: i128,
+        #[case] data_type: DataType,
+        #[case] message: &str,
     ) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let values = DecimalArray::new(
-            buffer![i128::from(i64::MAX) + 1, 0],
+            buffer![value, 0],
             DecimalDType::new(19, 2),
-            validity,
+            Validity::from_iter([true, false]),
             &mut ctx,
         );
-        let field = Field::new("", DataType::Decimal64(18, 2), values.dtype().is_nullable());
 
         let err = values
             .into_array()
-            .execute_arrow(Some(&field), &mut ctx)
-            .expect_err("a valid value outside the target width must fail");
-        assert!(
-            err.to_string()
-                .contains("every valid i128 value must fit in i64 to narrow")
-        );
+            .execute_arrow(Some(&Field::new("", data_type, true)), &mut ctx)
+            .expect_err("a valid value that the requested type cannot hold must fail");
+        assert!(err.to_string().contains(message), "{err}");
 
         Ok(())
     }
