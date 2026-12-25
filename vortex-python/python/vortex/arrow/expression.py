@@ -134,6 +134,8 @@ def _serialize_for_substrait(expression: pc.Expression, schema: pa.Schema) -> by
 def arrow_to_vortex(arrow_expression: pc.Expression, schema: pa.Schema) -> Expr:
     substrait_object = ExtendedExpression()
     substrait_object.ParseFromString(_serialize_for_substrait(arrow_expression, schema))
+    # Arrow also lists the names of struct children here, but a field reference is a column position.
+    substrait_object.base_schema.names[:] = schema.names
 
     for ref in substrait_object.referred_expr:
         _restore_timestamp_units(ref.expression, schema)

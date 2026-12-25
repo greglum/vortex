@@ -543,6 +543,25 @@ def test_get_fragments(ds: vx.dataset.VortexDataset) -> None:
     assert ds_filtered.to_table() == pa.concat_tables(f.to_table() for f in ds_filtered.get_fragments())
 
 
+@pytest.mark.parametrize("name", ["id", "value"])
+def test_filter_on_a_field_after_nested_fields(tmp_path: Path, name: str) -> None:
+    child = pa.struct([("id", pa.int64())])
+    table = pa.table(
+        {
+            "outer": pa.array([{"id": 1, "inner": {"id": 1}}] * 4, pa.struct([("id", pa.int64()), ("inner", child)])),
+            "structs": pa.array([[{"id": 1}]] * 4, pa.list_(child)),
+            "id": pa.array([0, 0, 0, 99], pa.int64()),
+            "value": pa.array([1, 20, 30, 2], pa.int64()),
+        }
+    )
+    path = tmp_path / "nested_first.vortex"
+    vx.io.write(vx.array(table), str(path))
+
+    dataset = vx.open(str(path)).to_dataset()
+    actual = dataset.to_table(columns=["id", "value"], filter=pc.field(name) > 10)
+    assert actual.to_pylist() == table.select(["id", "value"]).filter(pc.field(name) > 10).to_pylist()
+
+
 @pytest.mark.parametrize(
     "expression",
     [
