@@ -43,6 +43,37 @@ def _schema_for_substrait(schema: pa.Schema) -> pa.Schema:
     return pa.schema([_field_for_substrait(field) for field in schema])
 
 
+def _has_substrait_type(dtype: pa.DataType) -> bool:
+    try:
+        _ = pc.is_valid(pc.field(0)).to_substrait(pa.schema([("", dtype)]))
+    except pa.ArrowNotImplementedError:
+        return False
+    return True
+
+
+def _schema_with_substrait_types(schema: pa.Schema) -> pa.Schema:
+    # An empty struct keeps the position and the name of a column, and no comparison accepts it by mistake.
+    return pa.schema([f if _has_substrait_type(f.type) else f.with_type(pa.struct([])) for f in schema])
+
+
+def _to_substrait(expression: pc.Expression, schema: pa.Schema) -> bytes:
+    # Arrow serializes the whole schema with a filter, and has no Substrait type for some columns, such
+    # as fixed-size lists. They must not stop a filter on the other columns.
+    try:
+        return bytes(expression.to_substrait(schema))
+    except pa.ArrowNotImplementedError as error:
+        if "substrait::Type" not in str(error):
+            raise
+        supported_schema = _schema_with_substrait_types(schema)
+        if supported_schema == schema:
+            raise
+        try:
+            return bytes(expression.to_substrait(supported_schema))
+        except pa.ArrowNotImplementedError as retry_error:
+            # A missing kernel for the empty struct means that the filter needs the unsupported column.
+            raise (error if "struct<>" in str(retry_error) else retry_error) from None
+
+
 def _normalize_view_literals(expression: pc.Expression) -> pc.Expression | None:
     # PyArrow exposes no visitor for an Expression. Its reduction stores scalar literals as
     # one-row IPC columns and the expression tree in ordered, repeated metadata keys. Replace
@@ -109,7 +140,7 @@ def _serialize_for_substrait(expression: pc.Expression, schema: pa.Schema) -> by
     # Arrow binds comparisons before emitting Substrait. Since PyArrow 25 it can
     # compare two views directly. Mixed comparisons need apache/arrow#55171.
     try:
-        return bytes(expression.to_substrait(schema))
+        return _to_substrait(expression, schema)
     except pa.ArrowNotImplementedError as error:
         # Leave unrelated missing kernels alone. Arrow includes the operand types
         # in the diagnostic when it cannot bind a comparison.
@@ -119,7 +150,7 @@ def _serialize_for_substrait(expression: pc.Expression, schema: pa.Schema) -> by
         compat_schema = _schema_for_substrait(schema)
         if compat_schema != schema:
             try:
-                return bytes(expression.to_substrait(compat_schema))
+                return _to_substrait(expression, compat_schema)
             except pa.ArrowNotImplementedError:
                 pass
 
@@ -128,7 +159,7 @@ def _serialize_for_substrait(expression: pc.Expression, schema: pa.Schema) -> by
         normalized = _normalize_view_literals(expression)
         if normalized is None:
             raise
-        return bytes(normalized.to_substrait(compat_schema))
+        return _to_substrait(normalized, compat_schema)
 
 
 def arrow_to_vortex(arrow_expression: pc.Expression, schema: pa.Schema) -> Expr:

@@ -579,6 +579,35 @@ def test_filter_is_in_with_a_null_member_is_unsupported(tmp_path: Path) -> None:
         vx.open(str(path)).to_dataset().to_table(filter=pc.field("x").isin([1, None]))
 
 
+@pytest.mark.parametrize(
+    "column",
+    [
+        pa.array([[1.0, 2.0], None, [3.0, 4.0]], pa.list_(pa.float32(), 2)),
+        pa.array([{"v": [1.0, 2.0]}, None, {"v": None}], pa.struct([("v", pa.list_(pa.float32(), 2))])),
+        pa.array([1, None, 2], pa.decimal256(40, 2)),
+    ],
+    ids=["fixed_size_list", "struct", "decimal256"],
+)
+def test_filter_beside_a_column_without_a_substrait_type(
+    tmp_path: Path, column: "pa.Array[pa.Scalar[pa.DataType]]"
+) -> None:
+    table = pa.table({"column": column, "s": ["a", "b", "c"], "value": pa.array([1, 20, 30], pa.int64())})
+    path = tmp_path / "no_substrait_type.vortex"
+    vx.io.write(vx.array(table), str(path))
+    ds = vx.open(str(path)).to_dataset()
+
+    def values(expression: pc.Expression) -> list[int | None]:
+        return ds.to_table(columns=["value"], filter=expression)["value"].to_pylist()
+
+    assert values(pc.field("value") > 10) == [20, 30]
+    assert values((pc.field("value") > 10) & (pc.field("s") == "b")) == [20]
+    assert values(pc.is_valid(pc.field("column"))) == [1, 30]
+    with pytest.raises(pa.ArrowNotImplementedError, match="has no kernel"):
+        values(pc.field("value") == "a")
+    with pytest.raises(pa.ArrowInvalid, match="No match for FieldRef"):
+        values(pc.field("missing") > 1)
+
+
 def test_zero_batch_size_rejected(ds: vx.dataset.VortexDataset) -> None:
     with pytest.raises(ValueError, match="batch_size must be greater than zero"):
         ds.to_record_batch_reader(batch_size=0)
