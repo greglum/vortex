@@ -698,7 +698,13 @@ def expression(
         case "window_function":
             raise NotImplementedError
         case "if_then":
-            raise NotImplementedError
+            return if_then(
+                substrait_object.if_then,
+                functions,
+                schema,
+                extension_types=extension_types,
+                type_variations=type_variations,
+            )
         case "cast":
             raise NotImplementedError
         case "subquery":
@@ -707,6 +713,42 @@ def expression(
             raise NotImplementedError
         case rex_type:
             raise ValueError(f"unknown rex_type {rex_type}")
+
+
+def if_then(
+    substrait_object: Expression.IfThen,
+    functions: list[Callable[..., _expr.Expr]],
+    schema: NamedStruct,
+    *,
+    extension_types: ExtensionTypes,
+    type_variations: TypeVariations,
+) -> _expr.Expr:
+    """A conditional whose conditions are null checks, as DuckDB writes around an ``IN`` list.
+
+    PyArrow writes ``if_else`` and ``case_when`` alike, but only ``if_else`` gives null for a null
+    condition. So a condition that can be null is not supported.
+    """
+
+    def convert(value: Expression) -> _expr.Expr:
+        return expression(
+            value,
+            functions,
+            schema,
+            extension_types=extension_types,
+            type_variations=type_variations,
+        )
+
+    when_then: list[tuple[_expr.Expr, _expr.Expr]] = []
+    for clause in substrait_object.ifs:
+        condition = getattr(clause, "if")
+        if not condition.HasField("scalar_function") or functions[condition.scalar_function.function_reference] not in (
+            _expr.is_null,
+            _expr.is_not_null,
+        ):
+            raise NotImplementedError("Substrait if_then supports null checks as conditions only")
+        when_then.append((convert(condition), convert(clause.then)))
+    else_value = convert(getattr(substrait_object, "else")) if substrait_object.HasField("else") else None
+    return _expr.case_when(when_then, else_value=else_value)
 
 
 def singular_or_list(
